@@ -1,0 +1,27 @@
+services:
+  nas-monitor:
+    image: crpi-v2dhwnd4hw43z94j.cn-hangzhou.personal.cr.aliyuncs.com/feixingzhou/nas_monitor:v1.4
+    pull_policy: always
+    container_name: esp32-nas-monitor
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST_PROC: /host/proc
+      HOST_SYS: /host/sys
+      DISK_PATHS: /host/disks/disk1,/host/disks/disk2,/host/disks/disk3,/host/disks/disk4,/host/disks/disk5,/host/disks/disk6
+    ports:
+      - "127.0.0.1:8234:8080"
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - ${DISK1_PATH:?Set DISK1_PATH in .env}:/host/disks/disk1:ro
+      - ${DISK2_PATH:?Set DISK2_PATH in .env}:/host/disks/disk2:ro
+      - ${DISK3_PATH:?Set DISK3_PATH in .env}:/host/disks/disk3:ro
+      - ${DISK4_PATH:?Set DISK4_PATH in .env}:/host/disks/disk4:ro
+      - ${DISK5_PATH:?Set DISK5_PATH in .env}:/host/disks/disk5:ro
+      - ${DISK6_PATH:?Set DISK6_PATH in .env}:/host/disks/disk6:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
