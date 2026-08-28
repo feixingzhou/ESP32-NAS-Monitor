@@ -1,6 +1,6 @@
 services:
   nas-monitor:
-    image: crpi-v2dhwnd4hw43z94j.cn-hangzhou.personal.cr.aliyuncs.com/feixingzhou/nas_monitor:v1.4
+    image: crpi-v2dhwnd4hw43z94j.cn-hangzhou.personal.cr.aliyuncs.com/feixingzhou/nas_monitor:v1.5.1
     pull_policy: always
     container_name: esp32-nas-monitor
     restart: unless-stopped
@@ -21,7 +21,13 @@ services:
       - ${DISK5_PATH:?Set DISK5_PATH in .env}:/host/disks/disk5:ro
       - ${DISK6_PATH:?Set DISK6_PATH in .env}:/host/disks/disk6:ro
     read_only: true
+    # UGOS exposes the tachometer as a write-only ProcFS node
+    # (/proc/it86/fan).  Keep the container otherwise unprivileged, but allow
+    # root to bypass that mode bit solely to read the RPM value.
+    user: "0:0"
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      - DAC_OVERRIDE

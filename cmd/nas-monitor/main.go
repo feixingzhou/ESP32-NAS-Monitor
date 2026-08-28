@@ -25,24 +25,29 @@ const (
 )
 
 type config struct {
-	ListenAddr string
-	Username   string
-	Password   string
-	ProcRoot   string
-	SysRoot    string
-	Interface  string
+	ListenAddr  string
+	Username    string
+	Password    string
+	ProcRoot    string
+	SysRoot     string
+	Interface   string
 	CPUTempPath string
-	DiskPaths  []string
+	FanRPMPath  string
+	DiskPaths   []string
 }
 
 type sample struct {
-	Version  int       `json:"v"`
-	Time     time.Time `json:"ts"`
-	CPU      *float64  `json:"cpu"`
-	Memory   float64   `json:"mem"`
-	CPUTemp  *float64  `json:"cpu_temp"`
-	LAN1     network   `json:"lan1"`
-	Disks    []disk    `json:"disks"`
+	Version              int       `json:"v"`
+	Time                 time.Time `json:"ts"`
+	CPU                  *float64  `json:"cpu"`
+	Memory               float64   `json:"mem"`
+	CPUTemp              *float64  `json:"cpu_temp"`
+	CPUFreqMHz           uint32    `json:"cpu_mhz,omitempty"`
+	MemoryTotalBytes     uint64    `json:"mem_total_bytes,omitempty"`
+	MemoryAvailableBytes uint64    `json:"mem_available_bytes,omitempty"`
+	FanRPM               uint32    `json:"fan_rpm,omitempty"`
+	LAN1                 network   `json:"lan1"`
+	Disks                []disk    `json:"disks"`
 }
 
 type network struct {
@@ -51,9 +56,11 @@ type network struct {
 }
 
 type disk struct {
-	Name    string   `json:"name"`
-	UsedPct *float64 `json:"used_pct"`
-	Online  bool     `json:"online"`
+	Name           string   `json:"name"`
+	UsedPct        *float64 `json:"used_pct"`
+	Online         bool     `json:"online"`
+	TotalBytes     uint64   `json:"total_bytes,omitempty"`
+	AvailableBytes uint64   `json:"available_bytes,omitempty"`
 }
 
 type cpuCounters struct {
@@ -97,13 +104,14 @@ func main() {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		ListenAddr: envOr("LISTEN_ADDR", ":8080"),
-		Username:   os.Getenv("NAS_MONITOR_USER"),
-		Password:   os.Getenv("NAS_MONITOR_PASSWORD"),
-		ProcRoot:   envOr("HOST_PROC", "/host/proc"),
-		SysRoot:    envOr("HOST_SYS", "/host/sys"),
-		Interface:  envOr("NETWORK_INTERFACE", "eth0"),
+		ListenAddr:  envOr("LISTEN_ADDR", ":8080"),
+		Username:    os.Getenv("NAS_MONITOR_USER"),
+		Password:    os.Getenv("NAS_MONITOR_PASSWORD"),
+		ProcRoot:    envOr("HOST_PROC", "/host/proc"),
+		SysRoot:     envOr("HOST_SYS", "/host/sys"),
+		Interface:   envOr("NETWORK_INTERFACE", "eth0"),
 		CPUTempPath: os.Getenv("CPU_TEMP_PATH"),
+		FanRPMPath:  os.Getenv("FAN_RPM_PATH"),
 	}
 	if cfg.Username == "" || cfg.Password == "" {
 		return cfg, errors.New("NAS_MONITOR_USER and NAS_MONITOR_PASSWORD must be set")
@@ -163,9 +171,9 @@ type client struct {
 }
 
 type hub struct {
-	mu      sync.Mutex
-	clients map[*client]struct{}
-	sampler *sampler
+	mu       sync.Mutex
+	clients  map[*client]struct{}
+	sampler  *sampler
 	upgrader websocket.Upgrader
 }
 
@@ -176,7 +184,7 @@ func newHub(s *sampler) *hub {
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  256,
 			WriteBufferSize: 512,
-			CheckOrigin: func(_ *http.Request) bool { return true }, // Basic auth + TLS enforced by reverse proxy.
+			CheckOrigin:     func(_ *http.Request) bool { return true }, // Basic auth + TLS enforced by reverse proxy.
 		},
 	}
 }
@@ -296,7 +304,12 @@ func (s *sampler) read() sample {
 	now := time.Now().UTC()
 	currentCPU, cpuOK := readCPU(filepath.Join(s.cfg.ProcRoot, "stat"))
 	currentNet, netOK := readNetwork(filepath.Join(s.cfg.SysRoot, "class/net", s.cfg.Interface))
-	result := sample{Version: 1, Time: now, Memory: readMemory(filepath.Join(s.cfg.ProcRoot, "meminfo")), CPUTemp: readCPUTemp(s.cfg.SysRoot, s.cfg.CPUTempPath)}
+	memory, memoryTotal, memoryAvailable := readMemory(filepath.Join(s.cfg.ProcRoot, "meminfo"))
+	result := sample{Version: 2, Time: now, Memory: memory,
+		CPUTemp:          readCPUTemp(s.cfg.SysRoot, s.cfg.CPUTempPath),
+		CPUFreqMHz:       readCPUFrequency(filepath.Join(s.cfg.ProcRoot, "cpuinfo")),
+		MemoryTotalBytes: memoryTotal, MemoryAvailableBytes: memoryAvailable,
+		FanRPM: readFanRPM(s.cfg.ProcRoot, s.cfg.SysRoot, s.cfg.FanRPMPath)}
 	result.Disks = readDisks(s.cfg.DiskPaths)
 	if s.haveOld && cpuOK {
 		if total := currentCPU.Total - s.lastCPU.Total; total > 0 {
@@ -311,54 +324,140 @@ func (s *sampler) read() sample {
 			result.LAN1.TxBps = uint64(float64(currentNet.Tx-s.lastNet.Tx) / elapsed)
 		}
 	}
-	if cpuOK { s.lastCPU = currentCPU }
-	if netOK { s.lastNet = currentNet }
+	if cpuOK {
+		s.lastCPU = currentCPU
+	}
+	if netOK {
+		s.lastNet = currentNet
+	}
 	s.lastAt, s.haveOld = now, true
 	return result
 }
 
 func readCPU(path string) (cpuCounters, bool) {
 	file, err := os.Open(path)
-	if err != nil { return cpuCounters{}, false }
+	if err != nil {
+		return cpuCounters{}, false
+	}
 	defer file.Close()
 	scanner := bufio.NewScanner(file)
-	if !scanner.Scan() { return cpuCounters{}, false }
+	if !scanner.Scan() {
+		return cpuCounters{}, false
+	}
 	fields := strings.Fields(scanner.Text())
-	if len(fields) < 6 || fields[0] != "cpu" { return cpuCounters{}, false }
+	if len(fields) < 6 || fields[0] != "cpu" {
+		return cpuCounters{}, false
+	}
 	var values []uint64
 	for _, field := range fields[1:] {
 		value, parseErr := strconv.ParseUint(field, 10, 64)
-		if parseErr != nil { return cpuCounters{}, false }
+		if parseErr != nil {
+			return cpuCounters{}, false
+		}
 		values = append(values, value)
 	}
 	var total uint64
-	for _, value := range values { total += value }
+	for _, value := range values {
+		total += value
+	}
 	return cpuCounters{Total: total, Idle: values[3] + values[4]}, true
 }
 
-func readMemory(path string) float64 {
+func readMemory(path string) (float64, uint64, uint64) {
 	file, err := os.Open(path)
-	if err != nil { return 0 }
+	if err != nil {
+		return 0, 0, 0
+	}
 	defer file.Close()
-	var total, free, buffers, cached uint64
+	var total, free, buffers, cached, available uint64
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) < 2 { continue }
+		if len(fields) < 2 {
+			continue
+		}
 		value, _ := strconv.ParseUint(fields[1], 10, 64)
 		switch strings.TrimSuffix(fields[0], ":") {
-		case "MemTotal": total = value
-		case "MemFree": free = value
-		case "Buffers": buffers = value
-		case "Cached": cached = value
+		case "MemTotal":
+			total = value
+		case "MemFree":
+			free = value
+		case "Buffers":
+			buffers = value
+		case "Cached":
+			cached = value
+		case "MemAvailable":
+			available = value
 		}
 	}
-	if total == 0 { return 0 }
+	if total == 0 {
+		return 0, 0, 0
+	}
 	// Match the NAS dashboard's conventional "application memory" display:
 	// page cache and block buffers are reclaimable and are therefore excluded.
 	// This intentionally differs from Total - MemAvailable (memory pressure).
-	if free+buffers+cached >= total { return 0 }
-	return float64(total-free-buffers-cached) * 100 / float64(total)
+	if available == 0 {
+		available = free + buffers + cached
+	}
+	if free+buffers+cached >= total {
+		return 0, total * 1024, available * 1024
+	}
+	return float64(total-free-buffers-cached) * 100 / float64(total), total * 1024, available * 1024
+}
+
+func readCPUFrequency(path string) uint32 {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		fields := strings.SplitN(scanner.Text(), ":", 2)
+		if len(fields) != 2 || !strings.Contains(strings.ToLower(fields[0]), "cpu mhz") {
+			continue
+		}
+		mhz, parseErr := strconv.ParseFloat(strings.TrimSpace(fields[1]), 64)
+		if parseErr == nil && mhz > 0 {
+			return uint32(mhz + 0.5)
+		}
+	}
+	return 0
+}
+
+func readFanRPM(procRoot, sysRoot, explicitPath string) uint32 {
+	if explicitPath != "" {
+		value, err := readUint(explicitPath)
+		if err == nil && value > 0 {
+			return uint32(value)
+		}
+		return 0
+	}
+
+	// UGOS's hwmonitor daemon exposes the actual tachometer through this
+	// vendor procfs node, even on models where /sys/class/hwmon has no fan*_input.
+	// Its current format is: "sysfan1 speed:1138".
+	if content, err := os.ReadFile(filepath.Join(procRoot, "it86", "fan")); err == nil {
+		for _, field := range strings.Fields(string(content)) {
+			if !strings.HasPrefix(field, "speed:") {
+				continue
+			}
+			value, parseErr := strconv.ParseUint(strings.TrimPrefix(field, "speed:"), 10, 32)
+			if parseErr == nil && value > 0 {
+				return uint32(value)
+			}
+		}
+	}
+
+	// Retain the standard Linux fallback for other NAS hardware.
+	paths, _ := filepath.Glob(filepath.Join(sysRoot, "class/hwmon/hwmon*/fan*_input"))
+	for _, path := range paths {
+		value, err := readUint(path)
+		if err == nil && value > 0 {
+			return uint32(value)
+		}
+	}
+	return 0
 }
 
 func readCPUTemp(sysRoot, explicitPath string) *float64 {
@@ -377,9 +476,13 @@ func readCPUTemp(sysRoot, explicitPath string) *float64 {
 	if err == nil {
 		for _, namePath := range hwmonNames {
 			name, readErr := os.ReadFile(namePath)
-			if readErr != nil || !strings.Contains(strings.ToLower(string(name)), "coretemp") { continue }
+			if readErr != nil || !strings.Contains(strings.ToLower(string(name)), "coretemp") {
+				continue
+			}
 			value, readErr := os.ReadFile(filepath.Join(filepath.Dir(namePath), "temp1_input"))
-			if readErr != nil { continue }
+			if readErr != nil {
+				continue
+			}
 			if millidegrees, parseErr := strconv.ParseFloat(strings.TrimSpace(string(value)), 64); parseErr == nil && millidegrees > 0 {
 				celsius := millidegrees / 1000
 				return &celsius
@@ -387,10 +490,14 @@ func readCPUTemp(sysRoot, explicitPath string) *float64 {
 		}
 	}
 	zones, err := filepath.Glob(filepath.Join(sysRoot, "class/thermal/thermal_zone*/temp"))
-	if err != nil { return nil }
+	if err != nil {
+		return nil
+	}
 	for _, path := range zones {
 		value, err := os.ReadFile(path)
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		millidegrees, err := strconv.ParseFloat(strings.TrimSpace(string(value)), 64)
 		if err == nil && millidegrees > 0 {
 			celsius := millidegrees / 1000
@@ -408,7 +515,9 @@ func readNetwork(path string) (netCounters, bool) {
 
 func readUint(path string) (uint64, error) {
 	contents, err := os.ReadFile(path)
-	if err != nil { return 0, err }
+	if err != nil {
+		return 0, err
+	}
 	return strconv.ParseUint(strings.TrimSpace(string(contents)), 10, 64)
 }
 
@@ -423,6 +532,8 @@ func readDisks(paths []string) []disk {
 			if fs.read(path) == nil && fs.blocks > 0 {
 				used := float64(fs.blocks-fs.bavail) * 100 / float64(fs.blocks)
 				entry.UsedPct, entry.Online = &used, true
+				entry.TotalBytes = fs.blocks * fs.blockSize
+				entry.AvailableBytes = fs.bavail * fs.blockSize
 			}
 		}
 		result = append(result, entry)
@@ -431,11 +542,13 @@ func readDisks(paths []string) []disk {
 }
 
 // syscallStatfs keeps the platform-specific syscall detail out of the collector logic.
-type syscallStatfs struct { blocks, bavail uint64 }
+type syscallStatfs struct{ blocks, bavail, blockSize uint64 }
 
 func (s *syscallStatfs) read(path string) error {
 	var stat unixStatfs
-	if err := stat.read(path); err != nil { return err }
-	s.blocks, s.bavail = stat.blocks, stat.bavail
+	if err := stat.read(path); err != nil {
+		return err
+	}
+	s.blocks, s.bavail, s.blockSize = stat.blocks, stat.bavail, stat.blockSize
 	return nil
 }
