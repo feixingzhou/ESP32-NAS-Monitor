@@ -24,6 +24,15 @@ const (
 	writeTimeout     = 5 * time.Second
 )
 
+// UGOS Pro mounts internal volumes at /volumeN and external disks below
+// /mnt/@ext/<disk-id>. Compose exposes only those paths read-only at
+// /host/volumes/volumeN and /host/ext. Only paths that are real mount points in
+// the mount table are reported, so empty placeholder directories stay offline.
+var defaultDiskPaths = []string{
+	"auto:/host/volumes/volume[0-9]*",
+	"auto:/host/ext",
+}
+
 type config struct {
 	ListenAddr  string
 	Username    string
@@ -34,6 +43,14 @@ type config struct {
 	CPUTempPath string
 	FanRPMPath  string
 	DiskPaths   []string
+
+	// InfluxDB v2 write side output. All blank means the writer is disabled
+	// and the monitor behaves exactly as before.
+	InfluxURL    string
+	InfluxToken  string
+	InfluxOrg    string
+	InfluxBucket string
+	InfluxHost   string
 }
 
 type sample struct {
@@ -88,6 +105,14 @@ func main() {
 	}
 
 	hub := newHub(newSampler(cfg))
+	if cfg.InfluxURL != "" && cfg.InfluxToken != "" && cfg.InfluxBucket != "" {
+		// Independent, always-on sampler for historical recording. It does not
+		// depend on any WebSocket client being connected, so Grafana can show
+		// continuous history even when the ESP32 board is not in the NAS app.
+		influx := newInfluxWriter(cfg, newSampler(cfg))
+		influx.start()
+		log.Printf("influxdb writer enabled (bucket=%s org=%s host=%s)", cfg.InfluxBucket, cfg.InfluxOrg, cfg.InfluxHost)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthHandler)
 	mux.HandleFunc("GET /api/v1/stream", hub.streamHandler)
@@ -98,7 +123,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       130 * time.Second,
 	}
-	log.Printf("NAS monitor listening on %s; interface=%s; disks=%d", cfg.ListenAddr, cfg.Interface, len(cfg.DiskPaths))
+	log.Printf("NAS monitor listening on %s; interface=%s; disk_specs=%d", cfg.ListenAddr, cfg.Interface, len(cfg.DiskPaths))
 	log.Fatal(server.ListenAndServe())
 }
 
@@ -121,8 +146,19 @@ func loadConfig() (config, error) {
 			cfg.DiskPaths = append(cfg.DiskPaths, trimmed)
 		}
 	}
-	if len(cfg.DiskPaths) != 6 {
-		return cfg, fmt.Errorf("DISK_PATHS must contain exactly 6 comma-separated mounted paths, got %d", len(cfg.DiskPaths))
+	if len(cfg.DiskPaths) == 0 {
+		cfg.DiskPaths = append(cfg.DiskPaths, defaultDiskPaths...)
+	}
+	if len(cfg.DiskPaths) > 6 {
+		return cfg, fmt.Errorf("DISK_PATHS must contain 1 to 6 mounted paths or auto:<parent> entries, got %d", len(cfg.DiskPaths))
+	}
+	cfg.InfluxURL = os.Getenv("INFLUXDB_URL")
+	cfg.InfluxToken = os.Getenv("INFLUXDB_TOKEN")
+	cfg.InfluxOrg = envOr("INFLUXDB_ORG", "home")
+	cfg.InfluxBucket = os.Getenv("INFLUXDB_BUCKET")
+	cfg.InfluxHost = strings.TrimSpace(os.Getenv("NAS_INFLUX_HOST"))
+	if cfg.InfluxURL != "" && cfg.InfluxToken != "" && cfg.InfluxBucket != "" && cfg.InfluxHost == "" {
+		return cfg, errors.New("NAS_INFLUX_HOST must be set when InfluxDB history writing is enabled; use a stable NAS name, not a container hostname")
 	}
 	return cfg, nil
 }
@@ -310,7 +346,7 @@ func (s *sampler) read() sample {
 		CPUFreqMHz:       readCPUFrequency(filepath.Join(s.cfg.ProcRoot, "cpuinfo")),
 		MemoryTotalBytes: memoryTotal, MemoryAvailableBytes: memoryAvailable,
 		FanRPM: readFanRPM(s.cfg.ProcRoot, s.cfg.SysRoot, s.cfg.FanRPMPath)}
-	result.Disks = readDisks(s.cfg.DiskPaths)
+	result.Disks = readDisks(s.cfg.DiskPaths, s.cfg.ProcRoot)
 	if s.haveOld && cpuOK {
 		if total := currentCPU.Total - s.lastCPU.Total; total > 0 {
 			value := float64(total-(currentCPU.Idle-s.lastCPU.Idle)) * 100 / float64(total)
@@ -521,13 +557,27 @@ func readUint(path string) (uint64, error) {
 	return strconv.ParseUint(strings.TrimSpace(string(contents)), 10, 64)
 }
 
-func readDisks(paths []string) []disk {
+func readDisks(paths []string, procRoot string) []disk {
+	mounts, err := readMounts("/proc/self/mountinfo")
+	if err != nil {
+		// Never report a parent filesystem when mount identity is unknown.
+		mounts = nil
+	}
+	// A bind of an unmounted directory is itself a mount in the container.
+	// Match its filesystem root against real host mounts before accepting it.
+	hostMounts, hostErr := readMounts(filepath.Join(procRoot, "1/mountinfo"))
+	if hostErr != nil {
+		mounts = nil
+	} else {
+		mounts = verifyHostMounts(mounts, hostMounts)
+	}
+	paths = resolveDiskPaths(paths, mounts)
 	result := make([]disk, 0, len(paths))
 	for index, path := range paths {
 		entry := disk{Name: fmt.Sprintf("disk%d", index+1)}
 		var stat os.FileInfo
 		stat, err := os.Stat(path)
-		if err == nil && stat.IsDir() {
+		if err == nil && stat.IsDir() && isDiskMount(path, mounts) {
 			var fs syscallStatfs
 			if fs.read(path) == nil && fs.blocks > 0 {
 				used := float64(fs.blocks-fs.bavail) * 100 / float64(fs.blocks)
